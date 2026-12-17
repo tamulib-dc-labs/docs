@@ -1,0 +1,434 @@
+SA-CORE-2026-020 and Webform 6.3.2 Security Patch: Drupal 10.6.24
+===================================================================
+
+:Date: 2026-12-17
+:Author: Mark Baggett
+:Status: Draft
+:Applies to: Archipelago 1.7.0 on Kubernetes (namespace ``archipelago``)
+
+Summary
+-------
+
+This patch covers two security releases that landed this week.
+
+**SA-CORE-2026-020** (2026-12-16) is a critical information disclosure
+vulnerability in Drupal core's JSON:API module. JSON:API doesn't check
+access to restricted data and values closely enough. The advisory reports
+that the issue is being exploited in the wild. Every Drupal 10 version below
+**10.6.24** is affected. Drupal 10 is end-of-life, so 10.6.24 is a one-time
+release. Sites without JSON:API installed are not affected. We have JSON:API restricted
+via NGINX so we should be good regardless.
+
+Diego Pino (Archipelago Slack, 2026-12-16) recommends doing **both** of these:
+
+* upgrade core to 10.6.24, and
+* block ``/jsonapi`` in nginx. (already done)
+
+His view is that the core fix may be partial. JSON:API is mostly used
+during deployment, so blocking it publicly costs little. Because ADOs store
+their data in strawberryfield JSON rather than standard Drupal fields, he
+thinks the fix matters less for ADOs. He is considering a module change that
+hides strawberryfield data from JSON:API.
+
+**Webform 6.3.2** (2026-12-09) bundles a large set of security advisories
+(SA-CONTRIB-2026-0393 through 0415). Several are rated critical, including
+RCE, path traversal, SSTI and access bypass. Diego notes that the
+advisories he reviewed require an attacker who can **create or edit a
+webform**. Archipelago's ADO workflow doesn't use webform submission
+storage, and input goes through a custom controller tied to a logged-in
+user and a node. Diego tested 6.3.2 against Archipelago's ADO create and
+edit workflows and found no regressions.
+
+This is a **patch release**. It follows the same slimmed process as
+:doc:`10-6-22`: block at the edge, test locally from the production
+lockfile with pinned versions, then cut over with maintenance mode, a
+backup and a smoke test.
+
+What changes
+------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 30 35
+
+   * - Package / config
+     - Before
+     - After
+   * - ``drupal/core-recommended`` (plus scaffold and project-message)
+     - 10.6.22 (*confirm in Phase 1*)
+     - 10.6.24
+   * - ``drupal/webform``
+     - *confirm in Phase 1*
+     - 6.3.2
+   * - ``consolidation/robo``
+     - ``5.x-dev`` (pin from 10.6.22)
+     - unchanged
+   * - Edge (ingress or ``esmero-web``)
+     - ``/core/install.php`` blocked
+     - ``/core/install.php`` **and** ``/jsonapi`` blocked
+
+.. warning::
+
+   Do **not** require ``drupal/core-dev:10.6.24``. It pulls in a JSON schema
+   package that clashes with older code, and the install fails. Per Diego,
+   ``core-dev`` 10.6.23 is safe. As of 10.6.22, ``core-dev`` was not
+   installed here, so this should not apply. Confirm in Phase 1.
+
+Shared variables
+----------------
+
+All production commands below assume:
+
+.. code-block:: bash
+
+   NS=archipelago
+   POD=$(kubectl -n $NS get pods -o name | grep esmero-php | head -1 | cut -d/ -f2)
+   WEB=$(kubectl -n $NS get pods -o name | grep esmero-web | head -1 | cut -d/ -f2)
+   HOST=<archipelago-host>
+   echo $POD $WEB
+
+Phase 0: Immediate mitigation (do first, today)
+-----------------------------------------------
+
+#. **See who uses JSON:API now** before blocking it:
+
+   .. code-block:: bash
+
+      kubectl -n $NS exec $POD -- drush pm:list --status=enabled --filter=jsonapi
+      kubectl -n $NS logs $WEB --since=168h | grep '/jsonapi' | awk '{print $1}' | sort | uniq -c | sort -rn
+
+   If ``jsonapi`` isn't enabled, the site isn't vulnerable to
+   SA-CORE-2026-020. Still add the block, as defense in depth.
+
+#. **Block** ``/jsonapi`` **at the edge.** Put it next to the existing
+   ``install.php`` block from :doc:`10-6-22`, using the same method that was
+   used then.
+
+   *Ingress-nginx with snippet annotations* (deny everything from outside).
+   In-cluster callers that hit the ``esmero-web`` Service directly skip the
+   ingress and keep working:
+
+   .. code-block:: yaml
+
+      metadata:
+        annotations:
+          nginx.ingress.kubernetes.io/server-snippet: |
+            location = /core/install.php { return 403; }
+            location ^~ /jsonapi { deny all; return 403; }
+
+   *esmero-web nginx config* (Diego's snippet, in the main SSL server block):
+
+   .. code-block:: nginx
+
+      location ^~ /jsonapi {
+          deny all;
+          return 403;
+      }
+
+   If something inside the cluster needs JSON:API through ``esmero-web``,
+   use the allow-list version instead. Replace the addresses with the
+   pod or cluster CIDR that nginx sees:
+
+   .. code-block:: nginx
+
+      location ^~ /jsonapi {
+          allow 127.0.0.1;
+          allow ::1;
+          allow <CLUSTER_OR_SERVER_IP>;
+          deny all;
+          try_files $uri /index.php?$query_string;
+      }
+
+   To see which IP nginx records for a caller, request
+   ``https://$HOST/?itisme`` from that caller, then run
+   ``kubectl -n $NS logs -f $WEB | grep itisme``.
+
+#. **Verify** from outside the cluster:
+
+   .. code-block:: bash
+
+      for p in /jsonapi /jsonapi/node/digital_object /core/install.php; do
+        printf "%s " $p; curl -s -o /dev/null -w "%{http_code}\n" https://$HOST$p
+      done
+      # expect 403 for all
+
+   If the site uses language path prefixes, also check
+   ``/<langcode>/jsonapi``. ``^~ /jsonapi`` doesn't match those paths.
+
+Alternative: if the block can't go in today, uninstall the module with
+``drush pmu jsonapi``. Re-enable it only when it's needed for ingest or
+deployment. Before uninstalling, check what depends on it.
+
+Phase 1: Prep from production (read-only)
+-----------------------------------------
+
+#. Copy the composer files off the pod:
+
+   .. code-block:: bash
+
+      mkdir -p ~/prod-composer-10.6.24
+      kubectl -n $NS cp $POD:/var/www/html/composer.json ~/prod-composer-10.6.24/composer.json
+      kubectl -n $NS cp $POD:/var/www/html/composer.lock ~/prod-composer-10.6.24/composer.lock
+
+#. Record the starting state:
+
+   .. code-block:: bash
+
+      kubectl -n $NS exec $POD -- bash -c "cd /var/www/html && \
+        drush status --field=drupal-version; \
+        composer show drupal/webform | grep versions; \
+        composer show consolidation/robo | grep versions; \
+        composer show drupal/core-dev 2>&1 | head -1; \
+        php -v | head -1; \
+        drush updatedb:status"
+
+   Fill in:
+
+   :Drupal core:
+   :Webform:
+   :Robo:
+   :core-dev installed?:
+   :PHP:
+   :Pending updates:
+
+#. **Audit webform permissions.** The webform advisories depend on an
+   attacker who can create or edit webforms, so confirm that only trusted
+   roles can:
+
+   .. code-block:: bash
+
+      for perm in "administer webform" "create webform" "edit any webform" "edit own webform"; do
+        echo "== $perm"; kubectl -n $NS exec $POD -- drush role:list --filter="$perm" --format=list
+      done
+
+   Remove any of these from roles that don't need them. This is a
+   configuration change, so it can happen right away.
+
+#. Check whether ``require-dev`` in ``composer.json`` is empty. That decides
+   whether ``--no-dev`` is safe in Phase 3.
+
+Phase 2: Local test (Docker)
+----------------------------
+
+Run this in a local ``archipelago-deployment`` checkout using the same PHP
+version as production (``esmero/php-8.3-fpm:1.7.0-multiarch``).
+
+#. Swap in production's composer files and install:
+
+   .. code-block:: bash
+
+      cp drupal/composer.json drupal/composer.json.bak
+      cp drupal/composer.lock drupal/composer.lock.bak
+      cp ~/prod-composer-10.6.24/composer.* drupal/
+      docker compose up -d
+      docker exec -ti esmero-php bash -c "composer install && drush status --field=drupal-version"
+      # expect the Phase 1 version
+
+#. Optional, recommended: load a production database dump so ``updatedb``
+   runs against real data. See :doc:`10-6-22`, Phase 2.
+
+#. **Core.** Pin exact versions and don't run a broad ``composer update``:
+
+   .. code-block:: bash
+
+      docker exec -ti esmero-php bash -c "composer require \
+        drupal/core-recommended:10.6.24 \
+        drupal/core-composer-scaffold:10.6.24 \
+        drupal/core-project-message:10.6.24 -W"
+
+#. **Webform.** Try a targeted update first:
+
+   .. code-block:: bash
+
+      docker exec -ti esmero-php bash -c "composer update drupal/webform -W && composer show drupal/webform | grep versions"
+      # expect 6.3.2
+
+   If that doesn't reach 6.3.2 because a constraint holds it back, require
+   it directly. Drupal 10.3 or later is needed for the 6.3 branch:
+
+   .. code-block:: bash
+
+      docker exec -ti esmero-php bash -c "composer require 'drupal/webform:^6.3.2' -W"
+
+#. **Database updates:**
+
+   .. code-block:: bash
+
+      docker exec -ti esmero-php bash -c "drush updatedb -y && drush cr && drush status --field=drupal-version"
+
+#. **Check:**
+
+   * ``drush status`` reports **10.6.24**. ``composer show drupal/webform``
+     reports **6.3.2**.
+   * Drush runs with no ``undefined method addCommand`` error, which
+     confirms the Robo pin still holds.
+   * ``git diff drupal/composer.lock`` changes only core, webform and their
+     direct dependencies. No unexpected Archipelago packages moved.
+   * ``drupal/core-dev`` was not added.
+
+#. **Webform and ADO tests.** Run these as an admin, then again as a
+   non-admin user with edit rights:
+
+   * Create a new ADO through the webform workflow and save it.
+   * Edit an existing ADO and save it.
+   * Upload a file through a managed file element.
+   * Use an AJAX interaction, such as wizard steps or "add another".
+   * Use a multiple or composite element and an entity reference
+     autocomplete.
+   * The site loads, login works, and an object page renders.
+
+   .. note::
+
+      Expect the **Getty** vocabulary autocomplete to fail. Getty changed
+      their API on 2026-11-26. That failure isn't caused by this upgrade.
+      Diego is fixing it in the 1.7.0, 2.1.0 and 2.2.0 branches.
+
+#. Optional: copy Diego's nginx block into the local ``esmero-web``
+   config and confirm ``/jsonapi`` returns 403 locally.
+
+#. Keep the tested ``drupal/composer.json`` and ``drupal/composer.lock``,
+   then restore the ``.bak`` files to reset the local checkout.
+
+Phase 3: Production cutover
+---------------------------
+
+Code lives on the ``archipelago`` PVC (``/var/www/html``), so changes made
+through ``kubectl exec`` persist across pod restarts.
+
+#. **Maintenance mode on:**
+
+   .. code-block:: bash
+
+      kubectl -n $NS exec $POD -- bash -c "drush state:set system.maintenance_mode 1 && drush cr"
+
+#. **Back up** (code and database must be restorable together):
+
+   * Snapshot the ``archipelago`` PVC (VolumeSnapshot or ONTAP snapshot).
+     At minimum, keep ``~/prod-composer-10.6.24``.
+   * Dump or snapshot the external database.
+
+#. **Copy in the tested files:**
+
+   .. code-block:: bash
+
+      kubectl -n $NS cp drupal/composer.json $POD:/var/www/html/composer.json
+      kubectl -n $NS cp drupal/composer.lock $POD:/var/www/html/composer.lock
+
+#. **Loosen permissions** so core scaffold can rewrite files in
+   ``sites/default``:
+
+   .. code-block:: bash
+
+      kubectl -n $NS exec $POD -- bash -c "chmod u+w /var/www/html/web/sites/default /var/www/html/web/sites/default/settings.php"
+
+#. **Install.** Add ``--no-dev`` only if ``require-dev`` was empty in Phase 1:
+
+   .. code-block:: bash
+
+      kubectl -n $NS exec $POD -- bash -c "cd /var/www/html && composer install --no-dev"
+
+#. **Update the database**, protected against a dropped session:
+
+   .. code-block:: bash
+
+      kubectl -n $NS exec $POD -- bash -c "nohup drush updatedb -y > /tmp/updb.log 2>&1 &"
+      kubectl -n $NS exec $POD -- tail -f /tmp/updb.log   # wait for completion
+      kubectl -n $NS exec $POD -- drush cr
+
+#. **Restore and harden permissions:**
+
+   .. code-block:: bash
+
+      kubectl -n $NS exec $POD -- bash -c "chmod 444 /var/www/html/web/sites/default/settings.php && chmod 555 /var/www/html/web/sites/default"
+
+#. **Smoke test:**
+
+   * ``drush status --field=drupal-version`` returns ``10.6.24``.
+   * ``composer show drupal/webform`` returns ``6.3.2``.
+   * SAML login works.
+   * Create and edit an ADO through the webform, including a file upload,
+     as a non-admin editor.
+   * An object page renders, with IIIF manifest and Cantaloupe images.
+   * Search and facets work.
+   * AMI loads.
+   * ``/jsonapi`` and ``/core/install.php`` return 403 from outside.
+
+#. **Maintenance mode off:**
+
+   .. code-block:: bash
+
+      kubectl -n $NS exec $POD -- bash -c "drush state:set system.maintenance_mode 0 && drush cr"
+
+#. **Report back** in the Archipelago Slack thread.
+
+#. **Commit** the new ``composer.json``, ``composer.lock`` and the
+   ingress or nginx change wherever deployment config is kept.
+
+Rollback
+--------
+
+Roll back if ``composer install`` or ``drush updatedb`` fails, or the smoke
+test finds a blocking problem. Code and database must return together.
+
+#. Keep the site in maintenance mode.
+#. Restore the external database from the Phase 3 dump or snapshot.
+#. Restore code, either by:
+
+   * reverting the ``archipelago`` PVC to its snapshot, or
+   * copying back ``~/prod-composer-10.6.24/composer.*`` and running
+     ``composer install``.
+
+#. Run ``drush cr``, smoke test, then turn maintenance mode off.
+
+Even after a rollback, **leave the Phase 0 blocks in place** for
+``/jsonapi`` and ``/core/install.php``. The site is still exposed until
+the upgrade succeeds. If the webform update is what failed, consider
+rolling back only that package and shipping core alone, and check with
+Diego first.
+
+Follow-ups
+----------
+
+* **Keep the** ``/jsonapi`` **block** permanently, as with
+  ``install.php``. Open it to internal callers only when an ingest or
+  deployment step needs it.
+* **Strawberryfield and JSON:API:** watch for Diego's change that hides
+  strawberryfield data from JSON:API, and apply it when it's released.
+* **Getty autocomplete:** pick up the ``webform_strawberryfield`` fix on
+  the 1.7.0 branch when it lands.
+* **Webform review:** Diego is still reading the 6.3.2 diff (AJAX,
+  composite elements, managed file uploads, entity reference). He may ship
+  non-urgent patches to Archipelago code. Watch for them.
+* **Drupal 11:** Drupal 10 is end-of-life, and 10.6.24 was a one-time
+  release. Future core fixes may not reach 10.x, so the D11 move is now a
+  priority rather than a plan.
+* **Robo pin:** still on ``consolidation/robo:5.x-dev``. Move to a tagged
+  release once one includes the fix.
+
+Outcome
+-------
+
+*Fill in after the cutover.*
+
+:Completed:
+:Downtime:
+:Issues:
+:Final versions:
+
+References
+----------
+
+* Drupal security advisory SA-CORE-2026-020:
+  https://www.drupal.org/sa-core-2026-020
+* Core fix commit (linked by Diego):
+  https://git.drupalcode.org/project/drupal/-/commit/9ef2eca7ee5fc023a8990bc192c31e122776d9b6
+* Webform 6.3.2 release:
+  https://www.drupal.org/project/webform/releases/6.3.2
+* Webform security merge commit:
+  https://git.drupalcode.org/project/webform/-/commit/738aa308f77872d5fe6c26489615edcf301efe9f
+* PSA-2026-12-08 (advance notice of the webform release):
+  https://www.drupal.org/psa-2026-12-08
+* Archipelago Slack threads, Diego Pino, 2026-12-09 (webform) and
+  2026-12-16 (JSON:API)
+* :doc:`10-6-22`
+* :doc:`9999_updating_archipelago_using_local`
